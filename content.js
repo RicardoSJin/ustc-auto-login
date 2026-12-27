@@ -7,19 +7,26 @@
     'input[autocomplete="current-password"]'
   ].join(",");
   const SUBMIT_SELECTOR = "#submitBtn";
+  const VERSION = chrome.runtime.getManifest().version;
+  // 同一标签页短时间内最多自动提交几次；密码管理器里存着旧密码时，防止页面刷新后反复提交导致锁号。
+  const SUBMIT_LOG_KEY = "ustcAutoLoginSubmits";
+  const SUBMIT_LIMIT = 2;
+  const SUBMIT_WINDOW_MS = 5 * 60 * 1000;
 
   let clickTimer = null;
   let intervalId = null;
   let submitted = false;
   let configuredUsername = "";
   let settingsLoaded = false;
+  let manualUsername = false;
+  let manualPassword = false;
 
   function markState(state) {
     const root = document.documentElement;
     if (!root) return;
 
     root.dataset.ustcAutoLogin = state;
-    root.dataset.ustcAutoLoginVersion = "1.2.0";
+    root.dataset.ustcAutoLoginVersion = VERSION;
   }
 
   function setNativeInputValue(input, value) {
@@ -54,6 +61,49 @@
     // 只有页面 DOM 确实能读到密码值时才允许提交。
     // 视觉上的浏览器自动填充伪状态不足以证明 Angular 已收到密码。
     return Boolean(input?.value);
+  }
+
+  function recentSubmits() {
+    try {
+      const times = JSON.parse(sessionStorage.getItem(SUBMIT_LOG_KEY) || "[]");
+      return Array.isArray(times)
+        ? times.filter((time) => Date.now() - time < SUBMIT_WINDOW_MS)
+        : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function recordSubmit() {
+    try {
+      // 只记录时间，不记录账号或密码。
+      sessionStorage.setItem(SUBMIT_LOG_KEY, JSON.stringify([...recentSubmits(), Date.now()]));
+    } catch {
+      // 页面禁用存储时仍有 submitted 标记防止本页重复提交。
+    }
+  }
+
+  function handleUserInput(event) {
+    const input = event.target;
+    if (!(input instanceof HTMLInputElement)) return;
+
+    // 只认真实键盘输入和删除。密码管理器回填要么是脚本事件（isTrusted 为 false），
+    // 要么没有这些 inputType；整段粘贴视为已输入完整密码，仍可自动提交。
+    const typed = event.isTrusted
+      && /^(insertText|insertCompositionText|delete)/.test(event.inputType || "");
+
+    if (input.matches(PASSWORD_SELECTOR)) {
+      manualPassword = typed && Boolean(input.value);
+    } else if (typed && input.matches(USERNAME_SELECTOR)) {
+      manualUsername = true;
+    } else {
+      return;
+    }
+
+    if (typed && clickTimer !== null) {
+      window.clearTimeout(clickTimer);
+      clickTimer = null;
+    }
   }
 
   function syncAutofilledInput(input) {
@@ -148,6 +198,12 @@
     const usernameInput = document.querySelector(USERNAME_SELECTOR);
     if (!usernameInput) return;
 
+    if (manualUsername) {
+      // 用户正在改用其他账号，本页不再改写账号，也不自动提交。
+      markState("manual-username");
+      return;
+    }
+
     const passwordInput = document.querySelector(PASSWORD_SELECTOR);
     if (passwordInput?.getAttribute("autocomplete") !== "current-password") {
       // 认证页目前错误地标为 new-password，会阻止密码管理器使用已有密码。
@@ -157,10 +213,21 @@
     setNativeInputValue(usernameInput, configuredUsername);
     markState("waiting-password");
 
+    if (manualPassword) {
+      // 正在手动输入密码：输入第一个字符就提交会用错误密码登录，改由用户自己点登录。
+      markState("manual-password");
+      return;
+    }
+
     const submitButton = document.querySelector(SUBMIT_SELECTOR);
 
     // 密码只由浏览器密码管理器回填；插件不读取、保存或写入密码。
     if (!isPasswordReady(passwordInput) || !submitButton || !isUsableButton(submitButton)) {
+      return;
+    }
+
+    if (recentSubmits().length >= SUBMIT_LIMIT) {
+      markState("submit-limit");
       return;
     }
 
@@ -183,6 +250,7 @@
         syncAutofilledInput(currentUsername);
         syncAutofilledInput(currentPassword);
         submitted = true;
+        recordSubmit();
         markState("submitting");
         currentButton.click();
 
@@ -202,6 +270,8 @@
       }
     }, 400);
   }
+
+  document.addEventListener("input", handleUserInput, true);
 
   const observer = new MutationObserver(tryAutoLogin);
   // document_start 时 documentElement 可能尚未创建；Document 本身始终可观察。
@@ -227,6 +297,7 @@
     configuredUsername = String(changes.username.newValue || "").trim();
     settingsLoaded = true;
     submitted = false;
+    manualUsername = false;
     tryAutoLogin();
   });
 

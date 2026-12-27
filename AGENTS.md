@@ -40,7 +40,7 @@
    - **不配置账号**（在弹窗里点"清除"）：登录页只会标记 `account-not-configured`，不填也不点。**但 CARSI 两步确认不看账号配置，照样会自动点击**
    - **只验证填账号**：新建一个没有为该来源保存过密码的浏览器配置文件（Profile），在里面加载扩展。账号会被填进去，状态停在 `waiting-password`；密码框为空时永远不会提交
    - **看完整流程但不提交**：在 `content.js` 的 `currentButton.click()`（登录）或 `submitButton.click()`（CARSI）这一行打断点，停住以后直接关掉标签页
-   - **注意**：扩展启用并且配置了账号时，**不要手动往密码框里打字**。只要密码框非空，约 400 ms 后就会自动点击登录，输入一个字符就会拿错误的密码去提交（可能导致账号被锁）。账号框也会被每 250 ms 改回配置的值
+   - 手动输入（v1.3.0 起）：键盘输入密码时状态为 `manual-password`，不会自动提交；手动改账号后状态为 `manual-username`，本页不再改写账号。整段粘贴密码仍会自动提交
    - CARSI 的"全局同意"会被 IdP 记成长期授权，测试的时候要心里有数
 4. 用 curl 看不到表单：`id.ustc.edu.cn/cas/login` 的静态 HTML 里只有 `<app-root>`，表单是前端渲染出来的，选择器只能在浏览器 DevTools 的 Elements 面板里核对
 5. `matches` 只有 4 个 HTTPS 的 USTC 域名，本地 HTML 不会被注入。如果想离线做个模拟页，只能临时往 `matches` 里加本地地址，**这种改动不要提交** ❓（这条路没有实际试过）
@@ -58,8 +58,10 @@
 - **填账号**：用 `HTMLInputElement.prototype` 上原生的 `value` setter 写入，然后派发 `input`（`InputEvent`，`insertText`）和 `change` 事件，让 Angular 表单感知到。值已经一样时不重复写
 - **等待密码回填**：只有 `passwordInput.value` 真的非空才算就绪，浏览器显示的 autofill 伪状态不算。按钮"可用"的条件是：不是 `disabled`，`aria-disabled` 不为 `"true"`，并且 `offsetParent !== null`
 - **提交**：就绪以后等 400 ms 再核对一遍（账号值等于配置值、密码非空、按钮可用），再给两个输入框补发 `input` / `change`，设置 `submitted = true`，然后点击按钮。点击 3 s 后如果按钮还在 DOM 里：密码框已经被清空，就复位重试；密码仍然非空，就标记 `submit-no-navigation`，**不再重复提交**
+- **手动输入判断**（`handleUserInput`）：捕获阶段监听 `input`，只有 `isTrusted` 且 `inputType` 为 `insertText` / `insertCompositionText` / `delete*` 才算手动输入。Bitwarden 等扩展回填派发的是脚本事件（`isTrusted` 为 `false`），浏览器原生回填没有这些 `inputType`，不受影响
+- **自动提交上限**：每次自动提交把时间写入页面 `sessionStorage` 的 `ustcAutoLoginSubmits`（不含账号密码），同一标签页 5 分钟内满 2 次后标记 `submit-limit` 并停止自动提交，跨页面刷新有效
 - **账号存储**：存在 `chrome.storage.local` 的 `username` 键（字符串，先 trim 再保存，弹窗输入框 `maxlength="200"`）。"清除"就是 `remove("username")`。`content.js` 读取时默认值是 `""`，并监听 `chrome.storage.onChanged`（只看 `local` 区），账号一变就立即生效，同时复位 `submitted`
-- **注入标记**：在每个 frame 的 `<html>` 上写 `data-ustc-auto-login="<状态>"` 和 `data-ustc-auto-login-version`。版本号是**写死在 `content.js` 里的**，现在是 `1.2.0`。状态值有：`loaded`、`loading-settings`、`account-not-configured`、`waiting-password`、`submitting`、`submit-no-navigation`、`carsi-terms-{ready,submitting,control-failed}`、`carsi-global-consent-{ready,submitting,control-failed}`
+- **注入标记**：在每个 frame 的 `<html>` 上写 `data-ustc-auto-login="<状态>"` 和 `data-ustc-auto-login-version`。版本号取自 `chrome.runtime.getManifest()`。状态值有：`loaded`、`loading-settings`、`account-not-configured`、`waiting-password`、`submitting`、`submit-no-navigation`、`manual-username`、`manual-password`、`submit-limit`、`carsi-terms-{ready,submitting,control-failed}`、`carsi-global-consent-{ready,submitting,control-failed}`
   - 每次调用 `tryAutoLogin()` 都会先写 `loaded`。登录提交以后轮询不会停，所以 `submitting` / `submit-no-navigation` 最多只停留 250 ms 左右，就会被 `loaded` 覆盖；CARSI 提交前已经停掉了轮询，所以 `carsi-*-submitting` 会一直留着
   - `attributeFilter` 里故意没有 `data-*`。不要加进去，否则 `markState` 写标记会反过来触发 observer，形成自循环
 
@@ -88,7 +90,7 @@
 ## 开发流程
 
 - 目前 Git 历史只有 1 个提交，直接提交在 `main` 上；没有 PR，没有其它分支，也还没有定下分支命名约定 ❓
-- 发布（照 v1.2.0 的做法）：同时更新 `manifest.json` 的 `version` 和 `content.js` 里 `ustcAutoLoginVersion` 写死的版本号 → 跑语法检查，并在真实认证页上手动验证 → 打包 → 创建 GitHub Release：tag 用 `v<版本>`（目标分支 `main`），标题写 `v<版本> - <中文简述>`，附件上传 `ustc-auto-login-v<版本>.zip`，说明用中文
+- 发布（照 v1.2.0 的做法）：更新 `manifest.json` 的 `version` → 跑语法检查，并在真实认证页上手动验证 → 打包 → 创建 GitHub Release：tag 用 `v<版本>`（目标分支 `main`），标题写 `v<版本> - <中文简述>`，附件上传 `ustc-auto-login-v<版本>.zip`，说明用中文
 - 改了行为或选择器，要同步更新 `README.md`（README 里列了选择器、等待逻辑和隐私承诺）
 
 ## 编码风格
