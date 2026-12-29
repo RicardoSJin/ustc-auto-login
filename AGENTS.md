@@ -37,7 +37,7 @@
 1. `chrome://extensions`（或 `edge://extensions`）里打开开发者模式 → "加载已解压的扩展程序" → 选择仓库根目录。改完代码先在扩展页点"重新加载"，**再刷新认证页**，已经打开的页面不会重新注入新代码
 2. 查看运行状态：在认证页的 DevTools Console 里执行 `document.documentElement.dataset.ustcAutoLogin`。脚本带 `all_frames`，每个 frame 有自己的标记，要在 Console 的 frame 下拉框里切换。断点在 Sources → Content scripts → `content.js` 里打
 3. 在真实认证页上测试，但不真正提交凭据：
-   - **不配置账号**（在弹窗里点"清除"）：登录页只会标记 `account-not-configured`，不填也不点。**但 CARSI 两步确认不看账号配置，照样会自动点击**
+   - **不配置账号**（在弹窗里点"清除"）：登录页只会标记 `account-not-configured` 并在右上角提示，不填也不点。**但 CARSI 两步确认不看账号配置，照样会自动点击**
    - **只验证填账号**：新建一个没有为该来源保存过密码的浏览器配置文件（Profile），在里面加载扩展。账号会被填进去，状态停在 `waiting-password`；密码框为空时永远不会提交
    - **看完整流程但不提交**：在 `content.js` 的 `currentButton.click()`（登录）或 `submitButton.click()`（CARSI）这一行打断点，停住以后直接关掉标签页
    - 手动输入（v1.3.0 起）：键盘输入密码时状态为 `manual-password`，不会自动提交；手动改账号后状态为 `manual-username`，本页不再改写账号。整段粘贴密码仍会自动提交
@@ -61,8 +61,9 @@
 - **手动输入判断**（`handleUserInput`）：捕获阶段监听 `input`，只有 `isTrusted` 且 `inputType` 为 `insertText` / `insertCompositionText` / `delete*` 才算手动输入。Bitwarden 等扩展回填派发的是脚本事件（`isTrusted` 为 `false`），浏览器原生回填没有这些 `inputType`，不受影响
 - **自动提交上限**：每次自动提交把时间写入页面 `sessionStorage` 的 `ustcAutoLoginSubmits`（不含账号密码），同一标签页 5 分钟内满 2 次后标记 `submit-limit` 并停止自动提交，跨页面刷新有效
 - **账号存储**：存在 `chrome.storage.local` 的 `username` 键（字符串，先 trim 再保存，弹窗输入框 `maxlength="200"`）。"清除"就是 `remove("username")`。`content.js` 读取时默认值是 `""`，并监听 `chrome.storage.onChanged`（只看 `local` 区），账号一变就立即生效，同时复位 `submitted`
+- **页面提示**（v1.4.0 起，`noticeContent` / `updateNotice`）：只在顶层 frame 且有 `#nameInput` 时，在右上角说明为什么没有自动登录：`account-not-configured`（可以直接填学工号启用，写入 `storage.local`）、`waiting-password` 超过 3 s、`submit-limit`、`submit-no-navigation`。用封闭的 shadow root，页面脚本读不到里面填的账号；样式用 `adoptedStyleSheets`，不受页面 CSP 限制。内容不变时不能重建节点，否则会触发 observer 自循环。保存只认 `isTrusted` 的提交
 - **注入标记**：在每个 frame 的 `<html>` 上写 `data-ustc-auto-login="<状态>"` 和 `data-ustc-auto-login-version`。版本号取自 `chrome.runtime.getManifest()`。状态值有：`loaded`、`loading-settings`、`account-not-configured`、`waiting-password`、`submitting`、`submit-no-navigation`、`manual-username`、`manual-password`、`submit-limit`、`carsi-terms-{ready,submitting,control-failed}`、`carsi-global-consent-{ready,submitting,control-failed}`
-  - 每次调用 `tryAutoLogin()` 都会先写 `loaded`。登录提交以后轮询不会停，所以 `submitting` / `submit-no-navigation` 最多只停留 250 ms 左右，就会被 `loaded` 覆盖；CARSI 提交前已经停掉了轮询，所以 `carsi-*-submitting` 会一直留着
+  - 每次调用 `step()` 都会先写 `loaded`；已经提交过（`submitted`）就直接返回，所以 `submitting` / `submit-no-navigation`（v1.4.0 起）和 `carsi-*-submitting` 会一直留着
   - `attributeFilter` 里故意没有 `data-*`。不要加进去，否则 `markState` 写标记会反过来触发 observer，形成自循环
 
 ## 脆弱点（USTC 改版就会坏）

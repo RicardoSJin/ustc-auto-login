@@ -20,8 +20,15 @@
   let settingsLoaded = false;
   let manualUsername = false;
   let manualPassword = false;
+  let currentState = "";
+  let waitingSince = 0;
+  let notice = null;
+  let noticeDismissed = false;
+  // 密码管理器通常在 2 秒内回填；超过这个时间还没有密码才提示。
+  const PASSWORD_NOTICE_MS = 3000;
 
   function markState(state) {
+    currentState = state;
     const root = document.documentElement;
     if (!root) return;
 
@@ -179,9 +186,127 @@
     return false;
   }
 
+  function noticeContent() {
+    if (window !== window.top || !document.querySelector(USERNAME_SELECTOR)) return null;
+
+    if (currentState === "account-not-configured") {
+      return {
+        key: "account",
+        text: "自动登录还没有启用：当前浏览器里没有保存学工号 / GID。填一次即可，只保存在本浏览器。",
+        askAccount: true
+      };
+    }
+
+    if (currentState === "waiting-password" && Date.now() - waitingSince > PASSWORD_NOTICE_MS) {
+      return {
+        key: "password",
+        text: "账号已填好，还没有等到密码。请先解锁密码管理器再回填（Bitwarden 快捷键："
+          + (/Mac/.test(navigator.platform) ? "⌘⇧L" : "Ctrl+Shift+L")
+          + "），密码填入后会自动登录。想全自动，请在 Bitwarden 的「设置 → 自动填充」里开启「页面加载时自动填充」。"
+      };
+    }
+
+    if (currentState === "submit-limit") {
+      return {
+        key: "limit",
+        text: "5 分钟内已自动登录 2 次都没有成功，为避免锁号已停下。请核对密码管理器里保存的密码，然后手动登录。"
+      };
+    }
+
+    if (currentState === "submit-no-navigation") {
+      return {
+        key: "no-navigation",
+        text: "已自动点击登录，但页面没有跳转。请查看页面上的提示，然后手动登录。"
+      };
+    }
+
+    return null;
+  }
+
+  // 自动登录没有动作时，在登录页说明原因；以前只写在 data 标记里，看起来像插件失效。
+  function updateNotice() {
+    const content = noticeDismissed ? null : noticeContent();
+    if ((content?.key || "") === (notice?.key || "") && (!notice || notice.host.isConnected)) return;
+
+    notice?.host.remove();
+    notice = null;
+    if (!content || !document.body) return;
+
+    const host = document.createElement("div");
+    // 封闭的 shadow root：页面脚本读不到这里填写的账号，页面样式也不会影响它。
+    const root = host.attachShadow({ mode: "closed" });
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync(`
+      :host { all: initial; position: fixed; top: 16px; right: 16px; z-index: 2147483647; }
+      section { box-sizing: border-box; width: 320px; max-width: calc(100vw - 32px); padding: 14px 16px;
+        border: 1px solid #b9cfec; border-radius: 10px; background: #fff; color: #172033;
+        box-shadow: 0 8px 28px rgb(16 42 82 / 18%); font: 14px/1.6 system-ui, "PingFang SC", "Microsoft YaHei", sans-serif; }
+      header { display: flex; justify-content: space-between; align-items: center; font-weight: 600; }
+      p { margin: 6px 0 0; }
+      form { display: flex; gap: 8px; margin: 10px 0 0; }
+      input { flex: 1; min-width: 0; padding: 7px 9px; border: 1px solid #aeb7c6; border-radius: 7px; font: inherit; color: inherit; background: #fff; }
+      button { padding: 7px 12px; border: 1px solid #0759b8; border-radius: 7px; background: #0759b8; color: #fff; font: inherit; cursor: pointer; }
+      header button { padding: 0 6px; border: 0; background: none; color: #596579; font-size: 18px; line-height: 1; }
+      :focus-visible { outline: 2px solid #0759b8; outline-offset: 2px; }
+    `);
+    root.adoptedStyleSheets = [sheet];
+
+    const section = document.createElement("section");
+    section.setAttribute("role", "status");
+    const header = document.createElement("header");
+    const title = document.createElement("span");
+    title.textContent = "中科大认证自动登录";
+    const close = document.createElement("button");
+    close.type = "button";
+    close.textContent = "×";
+    close.setAttribute("aria-label", "关闭提示");
+    close.addEventListener("click", () => {
+      noticeDismissed = true;
+      updateNotice();
+    });
+    header.append(title, close);
+    const text = document.createElement("p");
+    text.textContent = content.text;
+    section.append(header, text);
+
+    if (content.askAccount) {
+      const form = document.createElement("form");
+      const input = document.createElement("input");
+      input.maxLength = 200;
+      input.placeholder = "学工号 / GID";
+      input.setAttribute("aria-label", "学工号 / GID");
+      const save = document.createElement("button");
+      save.type = "submit";
+      save.textContent = "启用";
+      form.append(input, save);
+      form.addEventListener("submit", (event) => {
+        event.preventDefault();
+        const username = input.value.trim();
+        if (!event.isTrusted || !username) return;
+        // 保存后由 storage.onChanged 立即开始填写，不需要刷新页面。
+        chrome.storage.local.set({ username }, () => {
+          if (chrome.runtime.lastError) text.textContent = "保存失败，请点击工具栏里的扩展图标重试。";
+        });
+      });
+      section.append(form);
+    }
+
+    root.append(section);
+    document.body.append(host);
+    notice = { host, key: content.key };
+  }
+
   function tryAutoLogin() {
-    markState("loaded");
+    step();
+    if (currentState !== "waiting-password") waitingSince = 0;
+    else if (!waitingSince) waitingSince = Date.now();
+    updateNotice();
+  }
+
+  function step() {
+    // 提交以后保留 submitting / submit-no-navigation，不再被 loaded 覆盖。
     if (submitted) return;
+    markState("loaded");
 
     if (tryCarsiConsent()) return;
 
@@ -265,6 +390,7 @@
           } else {
             // 不自动重复提交非空密码，避免错误状态下连续尝试导致账号锁定。
             markState("submit-no-navigation");
+            updateNotice();
           }
         }, 3000);
       }

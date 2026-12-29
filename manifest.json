@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "中科大认证自动登录",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "使用本地配置的账号自动完成中科大统一身份认证登录，并跳过 CARSI 的两段授权确认。",
   "permissions": ["storage"],
   "action": {
